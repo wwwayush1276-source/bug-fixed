@@ -15,10 +15,11 @@ var RedisClient *redis.Client
 var redisAvailable bool
 
 const (
-	TTLQuizState   = 2 * time.Hour
-	TTLLeaderboard = 2 * time.Hour
-	TTLSubmitted   = 1 * time.Hour
-	TTLConnected   = 1 * time.Hour
+	TTLQuizState          = 2 * time.Hour
+	TTLLeaderboard        = 2 * time.Hour
+	TTLSubmitted          = 1 * time.Hour
+	TTLConnected          = 1 * time.Hour
+	MaxLeaderboardEntries = int64(100)
 )
 
 func ConnectRedis() error {
@@ -108,14 +109,26 @@ func (r *Quiz2RedisOps) GetQuizState(ctx context.Context, quizID string) (*QuizS
 	return &state, nil
 }
 
+// leaderboardTrimRange returns the inclusive Redis ZREMRANGEBYRANK bounds that
+// drop the lowest-scoring entries while retaining the top maxEntries scores.
+// Redis sorted sets are ordered ascending by score (rank 0 = lowest, -1 = highest),
+// so removing [0, -(maxEntries+1)] keeps ranks [-maxEntries, -1].
+func leaderboardTrimRange(maxEntries int64) (start, stop int64) {
+	if maxEntries <= 0 {
+		return 0, -1
+	}
+	return 0, -(maxEntries + 1)
+}
+
 func (r *Quiz2RedisOps) UpdateLeaderboard(ctx context.Context, quizID, teamID string, score float64) error {
 	if !IsRedisAvailable() {
 		return nil
 	}
 	key := r.key(quizID, "lb")
-	pipe := RedisClient.Pipeline()
+	trimStart, trimStop := leaderboardTrimRange(MaxLeaderboardEntries)
+	pipe := RedisClient.TxPipeline()
 	pipe.ZAdd(ctx, key, redis.Z{Score: score, Member: teamID})
-	pipe.ZRemRangeByRank(ctx, key, 0, -101)
+	pipe.ZRemRangeByRank(ctx, key, trimStart, trimStop)
 	pipe.Expire(ctx, key, TTLLeaderboard)
 	_, err := pipe.Exec(ctx)
 	return err
@@ -125,8 +138,11 @@ func (r *Quiz2RedisOps) GetLeaderboard(ctx context.Context, quizID string, limit
 	if !IsRedisAvailable() {
 		return nil, nil
 	}
-	if limit > 50 {
-		limit = 50
+	if limit <= 0 {
+		return []redis.Z{}, nil
+	}
+	if limit > MaxLeaderboardEntries {
+		limit = MaxLeaderboardEntries
 	}
 	return RedisClient.ZRevRangeWithScores(ctx, r.key(quizID, "lb"), 0, limit-1).Result()
 }
